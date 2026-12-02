@@ -1,420 +1,235 @@
-import asyncio
 import hashlib
-from io import BytesIO
-import json
-import logging
 import os
-from pathlib import Path
 import re
-from urllib.parse import urlparse
-from aiohttp import ClientSession, ClientTimeout, web
-from PIL import Image, ImageEnhance, ImageOps
+import sqlite3
+from io import BytesIO
+from flask import Flask, request
 import pytesseract
-from telegram import Update
-from telegram.ext import (
-    ApplicationBuilder,
-    CommandHandler,
-    ContextTypes,
-    MessageHandler,
-    filters,
-)
+from PIL import Image, ImageOps
+import requests
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU")
+DB_PATH = os.environ.get("DB_PATH", "receipts.db")
+TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-BOT_TOKEN = (
-    os.getenv("BOT_TOKEN", "8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU")
-    or "8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU"
-).strip()
-PORT = int(os.getenv("PORT", "10000"))
-KEEPALIVE_INTERVAL_SECONDS = 300
-DEFAULT_KEEPALIVE_URL = ""
-
-STORE_FILE = Path("verified_tids.json")
-
-TEXT_PAIR_RE = re.compile(
-    r"([A-Za-z0-9\-_]{5,40})\s+(\d+(?:,\d{3})*(?:\.\d{1,2})?)"
-)
-TID_RE_LIST = [
-    re.compile(
-        r"(?:transaction\s*(?:id|no\.?|#)|trans\.?\s*id|tid|reference\s*(?:id|no\.?)|ref\.?\s*(?:no\.?|id)?|voucher\s*(?:no\.?|id)?)\s*[:\-]?\s*([A-Za-z0-9\-_]{6,40})",
-        re.IGNORECASE,
-    ),
-    re.compile(r"\b(\d{10,25})\b"),
-]
-AMOUNT_RE_LIST = [
-    re.compile(
-        r"(?:amount|total|paid|transfer\s*amount)\s*[:\-]?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(?:mmk|ks|kyats?)?",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(?:mmk|ks|kyats?)",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:mmk|ks|kyats?)\s*[:\-]?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)",
-        re.IGNORECASE,
-    ),
-]
+app = Flask(__name__)
 
 
-def clean_url(raw: str | None) -> str:
-  if not raw:
-    return ""
-  s = raw.strip().strip("[]()\"' \t\r\n")
-  parsed = urlparse(s)
-  if parsed.scheme in ("http", "https") and parsed.netloc:
-    return s.rstrip("/")
-  return ""
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS checked_receipts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tx_id TEXT UNIQUE,
+            img_hash TEXT,
+            provider TEXT,
+            amount TEXT,
+            chat_id INTEGER,
+            user_id INTEGER,
+            caption TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
 
 
-def get_keepalive_url() -> str:
-  for env_key in ("KEEPALIVE_URL", "RENDER_EXTERNAL_URL"):
-    val = clean_url(os.getenv(env_key))
-    if val:
-      return val if val.endswith("/health") else f"{val}/health"
-  fb = clean_url(DEFAULT_KEEPALIVE_URL)
-  if fb:
-    return fb if fb.endswith("/health") else f"{fb}/health"
-  return ""
+def is_duplicate(tx_id: str | None, img_hash: str) -> tuple[bool, str | None]:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+
+    if tx_id:
+        cur.execute("SELECT created_at FROM checked_receipts WHERE tx_id = ?", (tx_id,))
+        row = cur.fetchone()
+        if row:
+            conn.close()
+            return True, f"Transaction ID (<code>{tx_id}</code>) ကို အရင်က စစ်ပြီးသားဖြစ်ပါတယ်။ ({row[0]})"
+
+    cur.execute("SELECT created_at FROM checked_receipts WHERE img_hash = ?", (img_hash,))
+    row = cur.fetchone()
+    conn.close()
+
+    if row:
+        return True, f"ဒီပြေစာပုံကို အရင်က အသုံးပြုပြီးသားဖြစ်ပါတယ်။ ({row[0]})"
+
+    return False, None
 
 
-KEEPALIVE_URL = get_keepalive_url()
-
-
-def load_store() -> dict[str, dict]:
-  if not STORE_FILE.exists():
-    return {}
-  try:
-    with STORE_FILE.open("r", encoding="utf-8") as f:
-      data = json.load(f)
-      return data if isinstance(data, dict) else {}
-  except Exception as e:
-    logger.warning("Store load failed: %s", e)
-    return {}
-
-
-def save_store(data: dict[str, dict]) -> None:
-  try:
-    with STORE_FILE.open("w", encoding="utf-8") as f:
-      json.dump(data, f, ensure_ascii=False, indent=2)
-  except Exception as e:
-    logger.error("Store save failed: %s", e)
-
-
-VERIFIED_RECORDS: dict[str, dict] = load_store()
-
-
-def detect_provider(text: str) -> str:
-  low = text.lower()
-  if "wavepay" in low or "wave money" in low or "wave" in low:
-    return "WavePay"
-  return "KBZPay"
-
-
-def parse_amount(num_str: str) -> float | None:
-  try:
-    val = float(num_str.replace(",", "").strip())
-    return val if val > 0 else None
-  except ValueError:
-    return None
-
-
-def format_ks(amount: float) -> str:
-  val = abs(amount)
-  if val.is_integer():
-    return f"{int(val):,} Ks"
-  return f"{val:,.2f} Ks"
-
-
-def extract_user_display(text: str, tid: str | None, fallback: str) -> str:
-  phone = re.search(r"\b(09\d{7,10})\b", text)
-  if phone:
-    return phone.group(1)
-  m_9_10 = re.search(r"\b(9\d{8,9})\b", text)
-  if m_9_10:
-    return m_9_10.group(1)
-  for m in re.finditer(r"\b(\d{7,12})\b", text):
-    cand = m.group(1)
-    if tid and cand == tid:
-      continue
-    return cand
-  return fallback
-
-
-def parse_slip_text(
-    text: str, fallback_user: str
-) -> tuple[str | None, float | None, str]:
-  tid: str | None = None
-  for pat in TID_RE_LIST:
-    m = pat.search(text)
-    if m:
-      cand = m.group(1).strip().upper()
-      if not (cand.isdigit() and len(cand) < 8):
-        tid = cand
-        break
-
-  amount: float | None = None
-  for pat in AMOUNT_RE_LIST:
-    m = pat.search(text)
-    if m:
-      val = parse_amount(m.group(1))
-      if val is not None:
-        amount = val
-        break
-
-  if amount is None:
-    for m in re.finditer(r"\b(\d{1,3}(?:,\d{3})+|\d{3,8})\b", text):
-      tok = m.group(1)
-      if tid and tok.upper() == tid:
-        continue
-      digits = tok.replace(",", "")
-      if digits.startswith("09") and len(digits) >= 9:
-        continue
-      val = parse_amount(tok)
-      if val is not None and val >= 100:
-        amount = val
-        break
-
-  user_disp = extract_user_display(text, tid, fallback_user)
-  return tid, amount, user_disp
-
-
-def ocr_image(image_bytes: bytes) -> str:
-  try:
-    img = Image.open(BytesIO(image_bytes))
-    img = ImageOps.exif_transpose(img).convert("L")
-    w, h = img.size
-    if max(w, h) < 1600:
-      img = img.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
-    img = ImageEnhance.Contrast(img).enhance(1.6)
-    out = pytesseract.image_to_string(img, config="--psm 6")
-    return out or ""
-  except pytesseract.TesseractNotFoundError:
-    return ""
-  except Exception as e:
-    logger.warning("OCR skipped/failed: %s", e)
-    return ""
-
-
-async def reply_receipt(
-    update: Update,
-    key: str,
-    amount: float,
+def save_receipt(
+    tx_id: str | None,
+    img_hash: str,
     provider: str,
-    user_disp: str,
-) -> None:
-  if not update.message:
-    return
-  clean_key = key.strip().upper()
-  ks_str = format_ks(amount)
-  user_line = user_disp.strip() or clean_key
-
-  if clean_key in VERIFIED_RECORDS:
-    await update.message.reply_text(
-        f"⚠️ Duplicate Receipt\n{provider} | {ks_str}\n👤 {user_line}"
+    amount: str,
+    chat_id: int,
+    user_id: int | None,
+    caption: str,
+):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT OR IGNORE INTO checked_receipts
+        (tx_id, img_hash, provider, amount, chat_id, user_id, caption)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (tx_id, img_hash, provider, amount, chat_id, user_id, caption),
     )
-    return
-
-  VERIFIED_RECORDS[clean_key] = {
-      "amount": amount,
-      "provider": provider,
-      "user": user_line,
-      "tg_id": update.effective_user.id if update.effective_user else None,
-  }
-  save_store(VERIFIED_RECORDS)
-
-  await update.message.reply_text(
-      f"✅ Receipt Checked\n{provider} | {ks_str}\n👤 {user_line}"
-  )
+    conn.commit()
+    conn.close()
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-  if not update.message:
-    return
-  await update.message.reply_text(
-      "💳 KBZPay / WavePay Receipt Checker Ready!\n\n"
-      "Slip ပုံ ပို့ပေးပါ။\n\n"
-      "Commands:\n"
-      "/stats — စုစုပေါင်း မှတ်တမ်း\n"
-      "/reset_tid <ID> — မှတ်တမ်းဖြုတ်ရန်"
-  )
+def preprocess_image(img_bytes: bytes) -> Image.Image:
+    image = Image.open(BytesIO(img_bytes)).convert("RGB")
+    # Upscale slightly to help OCR read small numbers
+    w, h = image.size
+    if max(w, h) < 1600:
+        scale = 1600 / max(w, h)
+        image = image.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+    gray = ImageOps.grayscale(image)
+    return gray
 
 
-async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-  if not update.message:
-    return
-  cnt = len(VERIFIED_RECORDS)
-  total = sum(float(v.get("amount", 0)) for v in VERIFIED_RECORDS.values())
-  await update.message.reply_text(
-      f"📊 Total Receipts: {cnt}\n💰 Total Amount: {format_ks(total)}"
-  )
+def parse_receipt(text: str) -> dict:
+    low = text.lower()
 
-
-async def cmd_reset_tid(update: Update, context: ContextTypes.DEFAULT_TYPE):
-  if not update.message:
-    return
-  if not context.args:
-    await update.message.reply_text("သုံးနည်း: /reset_tid <ID>")
-    return
-  key = context.args[0].strip().upper()
-  if key in VERIFIED_RECORDS:
-    VERIFIED_RECORDS.pop(key, None)
-    save_store(VERIFIED_RECORDS)
-    await update.message.reply_text(f"🗑️ {key} ကို ဖယ်ရှားပြီးပါပြီ။")
-  else:
-    await update.message.reply_text(f"ℹ️ {key} ကို မတွေ့ပါ။")
-
-
-async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-  if not update.message or not update.message.photo:
-    return
-
-  tg_user_id = (
-      str(update.effective_user.id)
-      if (update.effective_user and update.effective_user.id)
-      else "Unknown"
-  )
-
-  photo = await update.message.photo[-1].get_file()
-  buf = BytesIO()
-  await photo.download_to_memory(out=buf)
-  raw_bytes = buf.getvalue()
-
-  img_hash = hashlib.sha256(raw_bytes).hexdigest()[:16].upper()
-  caption = (update.message.caption or "").strip()
-
-  ocr_text = await asyncio.to_thread(ocr_image, raw_bytes)
-  combined = f"{caption}\n{ocr_text}".strip()
-
-  provider = detect_provider(combined)
-  tid, amount, user_disp = parse_slip_text(combined, tg_user_id)
-
-  if amount is None and caption:
-    m_pair = TEXT_PAIR_RE.search(caption)
-    if m_pair:
-      if not tid:
-        tid = m_pair.group(1).strip().upper()
-      amount = parse_amount(m_pair.group(2))
+    # Detect provider (KBZPay or Wave)
+    if "kbzpay" in low or "kbz" in low or "transfer to" in low:
+        provider = "KBZPay"
+    elif "wave" in low or "wavemoney" in low:
+        provider = "Wave"
     else:
-      m_num = re.search(r"\b(\d{1,3}(?:,\d{3})+|\d{3,8})\b", caption)
-      if m_num:
-        amount = parse_amount(m_num.group(1))
+        provider = "Unknown"
 
-  if amount is None:
-    amount = 0.0
-
-  record_key = tid or f"IMG_{img_hash}"
-  await reply_receipt(
-      update=update,
-      key=record_key,
-      amount=amount,
-      provider=provider,
-      user_disp=user_disp,
-  )
-
-
-async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-  if not update.message or not update.message.text:
-    return
-
-  text = update.message.text.strip()
-  m = TEXT_PAIR_RE.search(text)
-  if not m:
-    return
-
-  tid = m.group(1).strip().upper()
-  amount = parse_amount(m.group(2))
-  if amount is None:
-    return
-
-  if tid.isdigit() and len(tid) >= 9 and amount < 100:
-    return
-
-  tg_user_id = (
-      str(update.effective_user.id)
-      if (update.effective_user and update.effective_user.id)
-      else tid
-  )
-  provider = detect_provider(text)
-  user_disp = extract_user_display(text, tid, tg_user_id)
-
-  await reply_receipt(
-      update=update,
-      key=tid,
-      amount=amount,
-      provider=provider,
-      user_disp=user_disp,
-  )
-
-
-async def health_handler(request: web.Request) -> web.Response:
-  return web.Response(text="OK")
-
-
-async def start_web_server():
-  app = web.Application()
-  for path in ("/", "/health"):
-    app.router.add_get(path, health_handler)
-  runner = web.AppRunner(app)
-  await runner.setup()
-  site = web.TCPSite(runner, "0.0.0.0", PORT)
-  await site.start()
-  logger.info("Web server listening on port %s", PORT)
-
-
-async def keepalive_loop(url: str, interval: int):
-  if not url:
-    logger.info("Keep-alive URL not set.")
-    return
-  await asyncio.sleep(30)
-  timeout = ClientTimeout(total=8)
-  async with ClientSession(timeout=timeout) as session:
-    while True:
-      try:
-        async with session.get(url) as resp:
-          logger.info("Keep-alive ping %s -> HTTP %s", url, resp.status)
-      except Exception as e:
-        logger.warning("Keep-alive ping failed: %s", e)
-      await asyncio.sleep(interval)
-
-
-async def main():
-  token = (os.getenv("BOT_TOKEN", BOT_TOKEN) or BOT_TOKEN).strip()
-  await start_web_server()
-
-  if not token:
-    logger.warning(
-        "BOT_TOKEN is empty; web server is running on port %s while waiting"
-        " for BOT_TOKEN.",
-        PORT,
+    # Extract amount candidates like 103,000.00 Ks, -103,000.00 Ks, 41,000 Ks
+    candidates = re.findall(
+        r"[-+]?\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]{4,9}(?:\.[0-9]{1,2})?)\s*(?:ks|mmk)?",
+        low,
     )
-    asyncio.create_task(keepalive_loop(KEEPALIVE_URL, KEEPALIVE_INTERVAL_SECONDS))
-    while True:
-      await asyncio.sleep(3600)
+    amount = "N/A"
+    if candidates:
+        # Prefer values with commas or largest numeric value
+        def score_val(s: str) -> float:
+            cleaned = s.replace(",", "")
+            try:
+                val = float(cleaned)
+            except ValueError:
+                return -1.0
+            return val + (1_000_000 if "," in s else 0)
 
-  tg_app = ApplicationBuilder().token(token).build()
-  tg_app.add_handler(CommandHandler("start", cmd_start))
-  tg_app.add_handler(CommandHandler("stats", cmd_stats))
-  tg_app.add_handler(CommandHandler("reset_tid", cmd_reset_tid))
-  tg_app.add_handler(MessageHandler(filters.PHOTO, on_photo))
-  tg_app.add_handler(
-      MessageHandler(filters.TEXT & ~filters.COMMAND, on_text)
-  )
+        best = max(candidates, key=score_val)
+        # Format cleanly without trailing .00 if integer
+        if best.endswith(".00"):
+            best = best[:-3]
+        amount = best
 
-  await tg_app.initialize()
-  await tg_app.start()
-  await tg_app.updater.start_polling(drop_pending_updates=True)
-  logger.info("Payment bot started.")
+    # Extract Transaction ID (10 to 25 digits)
+    tx_match = re.search(r"\b(\d{10,25})\b", re.sub(r"[^0-9\s]", " ", text))
+    tx_id = tx_match.group(1) if tx_match else None
 
-  asyncio.create_task(keepalive_loop(KEEPALIVE_URL, KEEPALIVE_INTERVAL_SECONDS))
+    return {
+        "provider": provider,
+        "amount": amount,
+        "tx_id": tx_id,
+    }
 
-  while True:
-    await asyncio.sleep(3600)
 
+def send_reply(chat_id: int, text: str, reply_to_message_id: int | None = None):
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+    }
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = reply_to_message_id
+    try:
+        requests.post(f"{TELEGRAM_API}/sendMessage", json=payload, timeout=15)
+    except Exception as e:
+        print("Send message error:", e)
+
+
+@app.get("/")
+def health():
+    return "Payment Check Bot is running.", 200
+
+
+@app.post("/webhook")
+def webhook():
+    update = request.get_json(silent=True) or {}
+    msg = update.get("message") or update.get("edited_message")
+    if not msg:
+        return "ok", 200
+
+    photos = msg.get("photo")
+    if not photos:
+        return "ok", 200
+
+    chat_id = msg["chat"]["id"]
+    msg_id = msg["message_id"]
+    user = msg.get("from", {})
+    user_id = user.get("id")
+    sender = user.get("first_name") or user.get("username") or "User"
+    caption = (msg.get("caption") or "").strip()
+
+    try:
+        file_id = photos[-1]["file_id"]
+        file_info = requests.get(
+            f"{TELEGRAM_API}/getFile", params={"file_id": file_id}, timeout=15
+        ).json()
+        if not file_info.get("ok"):
+            send_reply(chat_id, "⚠️ ပုံဖိုင်ကို ရယူ၍ မရပါ။", reply_to_message_id=msg_id)
+            return "ok", 200
+
+        file_path = file_info["result"]["file_path"]
+        img_bytes = requests.get(
+            f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=20
+        ).content
+
+        img_hash = hashlib.sha256(img_bytes).hexdigest()
+        processed_img = preprocess_image(img_bytes)
+        ocr_text = pytesseract.image_to_string(processed_img, config="--psm 6")
+
+        parsed = parse_receipt(ocr_text)
+        tx_id = parsed["tx_id"]
+        provider = parsed["provider"]
+        amount = parsed["amount"]
+
+        dup, dup_reason = is_duplicate(tx_id, img_hash)
+        if dup:
+            lines = [f"<b>{sender}</b>"]
+            if caption:
+                lines.append(f"<code>{caption}</code>")
+            lines.append("❌ <b>Duplicate Receipt!</b>")
+            lines.append(dup_reason or "ပြေစာ ထပ်နေပါသည်။")
+            send_reply(chat_id, "\n".join(lines), reply_to_message_id=msg_id)
+            return "ok", 200
+
+        # Save only if amount or tx_id was detected so random non-receipt images don't pollute DB
+        if amount != "N/A" or tx_id:
+            save_receipt(tx_id, img_hash, provider, amount, chat_id, user_id, caption)
+
+        lines = [f"<b>{sender}</b>"]
+        if caption:
+            lines.append(f"<code>{caption}</code>")
+        lines.append("✅ <b>Receipt Checked</b>")
+        lines.append(f"{provider} | <b>{amount} Ks</b>")
+        if tx_id:
+            lines.append(f"TxID: <code>{tx_id}</code>")
+        else:
+            lines.append("⚠️ TxID မဖတ်မိပါ (Manual စစ်ဆေးပါ)")
+
+        send_reply(chat_id, "\n".join(lines), reply_to_message_id=msg_id)
+
+    except Exception as e:
+        print("Webhook processing error:", e)
+        send_reply(chat_id, "⚠️ Receipt စစ်နေစဉ် Error တက်သွားပါတယ်။", reply_to_message_id=msg_id)
+
+    return "ok", 200
+
+
+init_db()
 
 if __name__ == "__main__":
-  asyncio.run(main())
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
