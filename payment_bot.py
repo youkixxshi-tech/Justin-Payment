@@ -22,7 +22,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # @BotFather က ရတဲ့ Bot Token အသစ်ကို ဒီမှာ သို့မဟုတ် Render Environment Variable (BOT_TOKEN) မှာ ထည့်ပါ
-BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_NEW_PAYMENT_BOT_TOKEN").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU").strip()
 PORT = int(os.getenv("PORT", "10000"))
 KEEPALIVE_INTERVAL_SECONDS = 300  # 5 minutes
 DEFAULT_KEEPALIVE_URL = ""
