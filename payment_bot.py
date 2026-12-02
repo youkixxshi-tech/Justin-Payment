@@ -25,7 +25,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN = os.getenv("8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU", "").strip()
+BOT_TOKEN = (
+    os.getenv("BOT_TOKEN", "8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU")
+    or "8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU"
+).strip()
 PORT = int(os.getenv("PORT", "10000"))
 KEEPALIVE_INTERVAL_SECONDS = 300
 DEFAULT_KEEPALIVE_URL = ""
@@ -138,7 +141,9 @@ def extract_user_display(text: str, tid: str | None, fallback: str) -> str:
   return tid or fallback
 
 
-def parse_slip_text(text: str, fallback_user: str) -> tuple[str | None, float | None, str]:
+def parse_slip_text(
+    text: str, fallback_user: str
+) -> tuple[str | None, float | None, str]:
   tid: str | None = None
   for pat in TID_RE_LIST:
     m = pat.search(text)
@@ -384,12 +389,22 @@ async def keepalive_loop(url: str, interval: int):
 
 
 async def main():
-  if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN environment variable is required.")
-
+  token = (
+      os.getenv("BOT_TOKEN", BOT_TOKEN) or BOT_TOKEN
+  ).strip()
   await start_web_server()
 
-  tg_app = ApplicationBuilder().token(BOT_TOKEN).build()
+  if not token:
+    logger.warning(
+        "BOT_TOKEN is empty; web server is running on port %s while waiting"
+        " for BOT_TOKEN.",
+        PORT,
+    )
+    asyncio.create_task(keepalive_loop(KEEPALIVE_URL, KEEPALIVE_INTERVAL_SECONDS))
+    while True:
+      await asyncio.sleep(3600)
+
+  tg_app = ApplicationBuilder().token(token).build()
   tg_app.add_handler(CommandHandler("start", cmd_start))
   tg_app.add_handler(CommandHandler("stats", cmd_stats))
   tg_app.add_handler(CommandHandler("reset_tid", cmd_reset_tid))
