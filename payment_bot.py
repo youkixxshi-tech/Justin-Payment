@@ -1,11 +1,14 @@
 import asyncio
+from io import BytesIO
 import json
 import logging
 import os
-import re
 from pathlib import Path
+import re
 from urllib.parse import urlparse
 from aiohttp import ClientSession, ClientTimeout, web
+from PIL import Image, ImageEnhance, ImageOps
+import pytesseract
 from telegram import Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -21,15 +24,43 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# @BotFather က ရတဲ့ Bot Token အသစ်ကို ဒီမှာ သို့မဟုတ် Render Environment Variable (BOT_TOKEN) မှာ ထည့်ပါ
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU").strip()
 PORT = int(os.getenv("PORT", "10000"))
 KEEPALIVE_INTERVAL_SECONDS = 300  # 5 minutes
 DEFAULT_KEEPALIVE_URL = ""
 
 TID_STORE_FILE = Path("verified_tids.json")
-# ဥပမာ: "TID123456 5000" သို့မဟုတ် "200001234567 15000"
-PAYMENT_PATTERN = re.compile(r"([A-Za-z0-9\-_]{6,40})\s+(\d+(?:\.\d{1,2})?)")
+
+# စာသားတိုက်ရိုက်ပို့ခြင်းအတွက် (ဥပမာ: "TID123456 5000" သို့မဟုတ် "200001234567 15000")
+PAYMENT_TEXT_PATTERN = re.compile(
+    r"([A-Za-z0-9\-_]{6,40})\s+(\d+(?:,\d{3})*(?:\.\d{1,2})?)"
+)
+
+# KPay / WavePay Slip စာသားထဲက TID ရှာရန် patterns
+TID_PATTERNS = [
+    re.compile(
+        r"(?:transaction\s*(?:id|no\.?|#)|trans\.?\s*id|tid|reference\s*(?:id|no\.?)|ref\.?\s*(?:no\.?|id)?)\s*[:\-]?\s*([A-Za-z0-9\-_]{6,40})",
+        re.IGNORECASE,
+    ),
+    # WavePay / KPay ဂဏန်းရှည် TID များ (ဥပမာ 10-25 digits)
+    re.compile(r"\b(\d{10,25})\b"),
+]
+
+# KPay / WavePay Slip စာသားထဲက Amount ရှာရန် patterns (MMK / Ks / Kyats / THB စသည်)
+AMOUNT_PATTERNS = [
+    re.compile(
+        r"(?:amount|total|paid|transfer\s*amount)\s*[:\-]?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(?:mmk|ks|kyats?)?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(?:mmk|ks|kyats?)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:mmk|ks|kyats?)\s*[:\-]?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)",
+        re.IGNORECASE,
+    ),
+]
 
 
 def clean_url(raw_url: str | None) -> str:
@@ -81,12 +112,133 @@ def save_verified_tids(records: dict[str, dict]) -> None:
 VERIFIED_TIDS: dict[str, dict] = load_verified_tids()
 
 
+def detect_wallet_provider(raw_text: str) -> str:
+  lowered = raw_text.lower()
+  if "kbzpay" in lowered or "kbz" in lowered or "kpay" in lowered:
+    return "KPay (KBZPay)"
+  if "wavepay" in lowered or "wave money" in lowered or "wave" in lowered:
+    return "WavePay"
+  return "KPay / WavePay"
+
+
+def parse_amount(raw_num: str) -> float | None:
+  try:
+    val = float(raw_num.replace(",", "").strip())
+    return val if val > 0 else None
+  except ValueError:
+    return None
+
+
+def extract_tid_and_amount_from_slip_text(
+    text: str,
+) -> tuple[str | None, float | None]:
+  found_tid: str | None = None
+  for pattern in TID_PATTERNS:
+    m = pattern.search(text)
+    if m:
+      candidate = m.group(1).strip().upper()
+      # ငွေပမာဏသေးသေးများကို TID အဖြစ် မမှားစေရန်
+      if not (candidate.isdigit() and len(candidate) < 8):
+        found_tid = candidate
+        break
+
+  found_amount: float | None = None
+  for pattern in AMOUNT_PATTERNS:
+    m = pattern.search(text)
+    if m:
+      amt = parse_amount(m.group(1))
+      if amt is not None:
+        found_amount = amt
+        break
+
+  # Amount tag မပါဘဲ ငွေပမာဏဖြစ်နိုင်တဲ့ ဂဏန်းသက်သက် (ဥပမာ 5,000 သို့မဟုတ် 15000) ရှာခြင်း
+  if found_amount is None:
+    for m in re.finditer(r"\b(\d{1,3}(?:,\d{3})+|\d{3,8})\b", text):
+      token = m.group(1)
+      if found_tid and token.upper() == found_tid:
+        continue
+      # ဖုန်းနံပါတ်ပုံစံ 09... ကို ကျော်ခြင်း
+      digits_only = token.replace(",", "")
+      if digits_only.startswith("09") and len(digits_only) >= 9:
+        continue
+      amt = parse_amount(token)
+      if amt is not None and amt >= 100:
+        found_amount = amt
+        break
+
+  return found_tid, found_amount
+
+
+def run_ocr_on_image_bytes(image_bytes: bytes) -> tuple[str, str | None]:
+  try:
+    image = Image.open(BytesIO(image_bytes))
+    image = ImageOps.exif_transpose(image).convert("L")
+    # OCR ပိုပီပြင်စေရန် အရွယ်အစား အနည်းငယ်ချဲ့ပြီး contrast မြှင့်ခြင်း
+    w, h = image.size
+    if max(w, h) < 1600:
+      image = image.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
+    image = ImageEnhance.Contrast(image).enhance(1.6)
+    extracted_text = pytesseract.image_to_string(image, config="--psm 6")
+    return extracted_text or "", None
+  except pytesseract.TesseractNotFoundError:
+    return (
+        "",
+        "Tesseract OCR binary မတွေ့ပါ (Server တွင် tesseract-ocr ထည့်ရန် လိုအပ်ပါသည်)။",
+    )
+  except Exception as e:
+    logger.error("OCR error: %s", e)
+    return "", f"ပုံဖတ်ရာတွင် အမှားဖြစ်သွားပါသည် ({e})။"
+
+
+async def verify_and_record_payment(
+    update: Update,
+    tid: str,
+    amount_val: float,
+    provider: str = "KPay / WavePay",
+    source_label: str = "Text",
+) -> None:
+  if not update.message:
+    return
+
+  tid = tid.strip().upper()
+  if tid in VERIFIED_TIDS:
+    prev = VERIFIED_TIDS[tid]
+    await update.message.reply_text(
+        "⚠️ *DUPLICATE TID DETECTED*\n\n"
+        f"🏦 *Provider:* *{provider}*\n"
+        f"🧾 *TID:* `{tid}`\n"
+        f"💰 *Previous Amount:* *{float(prev.get('amount', 0)):,.0f} MMK*\n"
+        "📌 *Status:* *Already Used (Reject)*",
+        parse_mode="Markdown",
+    )
+    return
+
+  VERIFIED_TIDS[tid] = {
+      "amount": amount_val,
+      "provider": provider,
+      "source": source_label,
+      "user_id": update.effective_user.id if update.effective_user else None,
+  }
+  save_verified_tids(VERIFIED_TIDS)
+
+  await update.message.reply_text(
+      "✅ *PAYMENT SLIP / TID LOGGED*\n\n"
+      f"🏦 *Provider:* *{provider}*\n"
+      f"🧾 *TID:* `{tid}`\n"
+      f"💰 *AMOUNT:* *{amount_val:,.0f} MMK*\n"
+      f"📥 *Input:* *{source_label}*\n"
+      "📌 *NOTE:* *Manual / Merchant API Check Pending*",
+      parse_mode="Markdown",
+  )
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if not update.message:
     return
   await update.message.reply_text(
-      "💳 *Wave / KPay TID Checker Ready!*\n\n"
-      "Transaction ID နဲ့ ငွေပမာဏကို ဒီလို ပို့ပေးပါ —\n"
+      "💳 *KPay / WavePay Slip & TID Checker Ready!*\n\n"
+      "• *ငွေလွှဲ Slip ပုံ* တိုက်ရိုက်ပို့နိုင်ပါသည်\n"
+      "• သို့မဟုတ် *TID နဲ့ ငွေပမာဏ* ကို ဒီလို ပို့ပေးပါ —\n"
       "*TID987654321 5000*\n\n"
       "Commands:\n"
       "• `/stats` — စစ်ပြီးသား TID အရေအတွက် ကြည့်ရန်\n"
@@ -132,49 +284,88 @@ async def reset_tid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def handle_payment_message(
+async def handle_photo_message(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+  if not update.message or not update.message.photo:
+    return
+
+  status_msg = await update.message.reply_text(
+      "🖼️ *KPay / WavePay Slip ပုံကို စစ်ဆေးနေပါသည်...*",
+      parse_mode="Markdown",
+  )
+
+  photo_file = await update.message.photo[-1].get_file()
+  buf = BytesIO()
+  await photo_file.download_to_memory(out=buf)
+  image_bytes = buf.getvalue()
+
+  ocr_text, ocr_err = await asyncio.to_thread(
+      run_ocr_on_image_bytes, image_bytes
+  )
+
+  if ocr_err:
+    await status_msg.edit_text(
+        "⚠️ *ပုံထဲက စာသားကို တိုက်ရိုက်ဖတ်မရသေးပါ*\n\n"
+        f"📌 *Reason:* `{ocr_err}`\n"
+        "💡 *TID နဲ့ ငွေပမာဏ* ကို စာသားနဲ့ ဒီလို ပို့ပေးပါ —\n"
+        "*TID12345678 5000*",
+        parse_mode="Markdown",
+    )
+    return
+
+  caption = update.message.caption or ""
+  combined_text = f"{caption}\n{ocr_text}".strip()
+  provider = detect_wallet_provider(combined_text)
+  tid, amount_val = extract_tid_and_amount_from_slip_text(combined_text)
+
+  if not tid or amount_val is None:
+    await status_msg.edit_text(
+        "⚠️ *Slip ပုံထဲက TID သို့မဟုတ် Amount ကို အပြည့်အစုံ ရှာမတွေ့ပါ*\n\n"
+        f"🏦 *Detected Provider:* *{provider}*\n"
+        f"🧾 *Found TID:* `{tid or 'Not Found'}`\n"
+        f"💰 *Found Amount:* *{f'{amount_val:,.0f} MMK' if amount_val else 'Not Found'}*\n\n"
+        "💡 *TID နဲ့ Amount* ကို စာသားနဲ့ တွဲပို့ကြည့်ပါ (ဥပမာ: `TID12345678 5000`)",
+        parse_mode="Markdown",
+    )
+    return
+
+  await status_msg.delete()
+  await verify_and_record_payment(
+      update=update,
+      tid=tid,
+      amount_val=amount_val,
+      provider=provider,
+      source_label="Slip Photo (OCR)",
+  )
+
+
+async def handle_payment_text_message(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
   if not update.message or not update.message.text:
     return
 
   text = update.message.text.strip()
-  match = PAYMENT_PATTERN.search(text)
+  match = PAYMENT_TEXT_PATTERN.search(text)
   if not match:
     return
 
   tid = match.group(1).strip().upper()
-  amount_str = match.group(2).strip()
-  amount_val = float(amount_str)
+  amount_val = parse_amount(match.group(2))
+  if amount_val is None:
+    return
 
-  # ငွေပမာဏ မဟုတ်နိုင်တဲ့ ဂဏန်းသက်သက် (ဥပမာ ID နှစ်ခုဆက်နေတာ) ကို ခွဲခြားရန်
   if tid.isdigit() and len(tid) >= 9 and amount_val < 100:
     return
 
-  if tid in VERIFIED_TIDS:
-    prev = VERIFIED_TIDS[tid]
-    await update.message.reply_text(
-        "⚠️ *DUPLICATE TID DETECTED*\n\n"
-        f"🧾 *TID:* `{tid}`\n"
-        f"💰 *Previous Amount:* *{float(prev.get('amount', 0)):,.0f} MMK*\n"
-        "📌 *Status:* *Already Used (Reject)*",
-        parse_mode="Markdown",
-    )
-    return
-
-  # နောင်တွင် Official KPay / WavePay Merchant API ချိတ်မည့်နေရာ (လောလောဆယ် Log & Record သိမ်းထားခြင်း)
-  VERIFIED_TIDS[tid] = {
-      "amount": amount_val,
-      "user_id": update.effective_user.id if update.effective_user else None,
-  }
-  save_verified_tids(VERIFIED_TIDS)
-
-  await update.message.reply_text(
-      "✅ *PAYMENT TID LOGGED*\n\n"
-      f"🧾 *TID:* `{tid}`\n"
-      f"💰 *AMOUNT:* *{amount_val:,.0f} MMK*\n"
-      "📌 *NOTE:* *Manual / API Verification Pending*",
-      parse_mode="Markdown",
+  provider = detect_wallet_provider(text)
+  await verify_and_record_payment(
+      update=update,
+      tid=tid,
+      amount_val=amount_val,
+      provider=provider,
+      source_label="Text Message",
   )
 
 
@@ -228,14 +419,17 @@ async def main():
   tg_app.add_handler(CommandHandler("start", start_command))
   tg_app.add_handler(CommandHandler("stats", stats_command))
   tg_app.add_handler(CommandHandler("reset_tid", reset_tid_command))
+  tg_app.add_handler(MessageHandler(filters.PHOTO, handle_photo_message))
   tg_app.add_handler(
-      MessageHandler(filters.TEXT & ~filters.COMMAND, handle_payment_message)
+      MessageHandler(
+          filters.TEXT & ~filters.COMMAND, handle_payment_text_message
+      )
   )
 
   await tg_app.initialize()
   await tg_app.start()
   await tg_app.updater.start_polling(drop_pending_updates=True)
-  logger.info("Payment Telegram Bot polling started.")
+  logger.info("Payment Telegram Bot (Text + Photo OCR) polling started.")
 
   asyncio.create_task(keepalive_loop(KEEPALIVE_URL, KEEPALIVE_INTERVAL_SECONDS))
 
