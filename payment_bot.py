@@ -15,6 +15,8 @@ PORT = int(os.environ.get("PORT", "10000"))
 
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
+MYANMAR_DIGITS = str.maketrans("၀၁၂၃၄၅၆၇၈၉", "0123456789")
+
 app = Flask(__name__)
 
 
@@ -104,37 +106,50 @@ def preprocess_image(img_bytes: bytes) -> Image.Image:
     return ImageOps.grayscale(image)
 
 
-def parse_receipt(text: str) -> dict:
-    low = text.lower()
+def normalize_text(text: str) -> str:
+    return text.translate(MYANMAR_DIGITS)
 
+
+def parse_receipt(raw_text: str) -> dict:
+    norm = normalize_text(raw_text)
+    low = norm.lower()
+
+    if "wave" in low or "wavemoney" in low or "receipt by wave" in low or "ကျပ်" in norm:
+        provider = "Wave" if ("wave" in low or "receipt by wave" in low or "ကျပ်" in norm) else "Unknown"
     if "kbzpay" in low or "kbz" in low or "transfer to" in low:
         provider = "KBZPay"
-    elif "wave" in low or "wavemoney" in low:
+    elif "wave" in low or "wavemoney" in low or "receipt by wave" in low or "ကျပ်" in norm:
         provider = "Wave"
     else:
         provider = "Unknown"
 
     candidates = re.findall(
-        r"[-+]?\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]{4,9}(?:\.[0-9]{1,2})?)\s*(?:ks|mmk)?",
+        r"[-+]?\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]{4,9}(?:\.[0-9]{1,2})?)\s*(?:ks|mmk|ကျပ်)?",
         low,
     )
     amount = "N/A"
     if candidates:
         def score_val(s: str) -> float:
-            cleaned = s.replace(",", "")
+            cleaned = s.strip().replace(",", "")
             try:
                 val = float(cleaned)
             except ValueError:
                 return -1.0
             return val + (1_000_000 if "," in s else 0)
 
-        best = max(candidates, key=score_val)
+        best = max(candidates, key=score_val).strip()
         if best.endswith(".00"):
             best = best[:-3]
         amount = best
 
-    tx_match = re.search(r"\b(\d{10,25})\b", re.sub(r"[^0-9\s]", " ", text))
-    tx_id = tx_match.group(1) if tx_match else None
+    # Exclude 10-digit Myanmar phone numbers starting with 09
+    digits_only_space = re.sub(r"[^0-9\s]", " ", norm)
+    tx_candidates = re.findall(r"\b(\d{9,25})\b", digits_only_space)
+    tx_id = None
+    for cand in tx_candidates:
+        if not (len(cand) == 10 and cand.startswith("09")):
+            tx_id = cand
+            break
 
     return {
         "provider": provider,
@@ -207,7 +222,8 @@ def webhook():
 
         img_hash = hashlib.sha256(img_bytes).hexdigest()
         processed_img = preprocess_image(img_bytes)
-        ocr_text = pytesseract.image_to_string(processed_img, config="--psm 6")
+        ocr_text = pytesseract.image_to_string(processed_img, lang="eng+mya", config="--psm 6")
+        print("OCR TEXT:", repr(ocr_text))
 
         parsed = parse_receipt(ocr_text)
         tx_id = parsed["tx_id"]
