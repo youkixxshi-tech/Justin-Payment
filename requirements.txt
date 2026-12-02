@@ -1,5 +1,5 @@
-python-telegram-bot==22.8
-aiohttp
-requests
-pytesseract
-Pillow
+flask==3.0.3
+gunicorn==22.0.0
+requests==2.32.3
+pillow==10.4.0
+pytesseract==0.3.13
