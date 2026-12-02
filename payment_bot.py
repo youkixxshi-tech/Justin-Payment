@@ -114,8 +114,6 @@ def parse_receipt(raw_text: str) -> dict:
     norm = normalize_text(raw_text)
     low = norm.lower()
 
-    if "wave" in low or "wavemoney" in low or "receipt by wave" in low or "ကျပ်" in norm:
-        provider = "Wave" if ("wave" in low or "receipt by wave" in low or "ကျပ်" in norm) else "Unknown"
     if "kbzpay" in low or "kbz" in low or "transfer to" in low:
         provider = "KBZPay"
     elif "wave" in low or "wavemoney" in low or "receipt by wave" in low or "ကျပ်" in norm:
@@ -142,7 +140,6 @@ def parse_receipt(raw_text: str) -> dict:
             best = best[:-3]
         amount = best
 
-    # Exclude 10-digit Myanmar phone numbers starting with 09
     digits_only_space = re.sub(r"[^0-9\s]", " ", norm)
     tx_candidates = re.findall(r"\b(\d{9,25})\b", digits_only_space)
     tx_id = None
