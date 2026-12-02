@@ -105,6 +105,7 @@ def compress_image_for_ocr(img_bytes: bytes) -> bytes:
         image = image.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
     gray = ImageOps.grayscale(image)
 
+    data = b""
     for quality in (80, 65, 50, 35):
         buf = BytesIO()
         gray.save(buf, format="JPEG", quality=quality, optimize=True)
@@ -152,10 +153,38 @@ def parse_receipt(raw_text: str) -> dict:
     else:
         provider = "Unknown"
 
-    candidates = re.findall(
-        r"[-+]?\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]{4,9}(?:\.[0-9]{1,2})?)\s*(?:ks|mmk|ကျပ်)?",
-        low,
+    # 1) Extract TxID first (10-25 digits, excluding 10-digit 09 phone numbers)
+    digits_only_space = re.sub(r"[^0-9\s]", " ", norm)
+    tx_candidates = re.findall(r"\b(\d{10,25})\b", digits_only_space)
+    tx_id = None
+    for cand in tx_candidates:
+        if not (len(cand) == 10 and cand.startswith("09")):
+            tx_id = cand
+            break
+
+    # 2) Remove TxID from text so digits inside TxID are never treated as amount
+    text_for_amount = low
+    if tx_id:
+        text_for_amount = text_for_amount.replace(tx_id, " ")
+
+    # Remove time/date patterns like HH:MM:SS or DD/MM/YYYY
+    text_for_amount = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", text_for_amount)
+    text_for_amount = re.sub(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", " ", text_for_amount)
+
+    # Prefer amounts explicitly followed by currency unit (ks / mmk / ကျပ်)
+    tagged_matches = re.findall(
+        r"[-+]?\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]{3,8}(?:\.[0-9]{1,2})?)\s*(?:ks|mmk|ကျပ်)",
+        text_for_amount,
     )
+
+    fallback_matches = []
+    if not tagged_matches:
+        fallback_matches = re.findall(
+            r"[-+]?\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?)",
+            text_for_amount,
+        )
+
+    candidates = tagged_matches if tagged_matches else fallback_matches
     amount = "N/A"
     if candidates:
         def score_val(s: str) -> float:
@@ -164,20 +193,17 @@ def parse_receipt(raw_text: str) -> dict:
                 val = float(cleaned)
             except ValueError:
                 return -1.0
+            # Avoid treating 10-digit 09 phone numbers as amount
+            if len(cleaned.split(".")[0]) == 10 and cleaned.startswith("09"):
+                return -1.0
             return val + (1_000_000 if "," in s else 0)
 
-        best = max(candidates, key=score_val).strip()
-        if best.endswith(".00"):
-            best = best[:-3]
-        amount = best
-
-    digits_only_space = re.sub(r"[^0-9\s]", " ", norm)
-    tx_candidates = re.findall(r"\b(\d{9,25})\b", digits_only_space)
-    tx_id = None
-    for cand in tx_candidates:
-        if not (len(cand) == 10 and cand.startswith("09")):
-            tx_id = cand
-            break
+        valid = [c.strip() for c in candidates if score_val(c) >= 0]
+        if valid:
+            best = max(valid, key=score_val)
+            if best.endswith(".00"):
+                best = best[:-3]
+            amount = best
 
     return {
         "provider": provider,
