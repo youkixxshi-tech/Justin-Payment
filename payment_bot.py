@@ -2,8 +2,10 @@ import hashlib
 import os
 import re
 import sqlite3
+import threading
+import time
 from io import BytesIO
-from flask import Flask, request
+from flask import Flask
 import pytesseract
 from PIL import Image, ImageOps
 import requests
@@ -14,7 +16,6 @@ DB_PATH = (os.environ.get("DB_PATH") or "receipts.db").strip()
 PORT = int(os.environ.get("PORT", "10000"))
 
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
-
 MYANMAR_DIGITS = str.maketrans("၀၁၂၃၄၅၆၇၈၉", "0123456789")
 
 app = Flask(__name__)
@@ -60,16 +61,14 @@ def is_duplicate(tx_id: str | None, img_hash: str) -> tuple[bool, str | None]:
         row = cur.fetchone()
         if row:
             conn.close()
-            msg = f"Transaction ID (<code>{tx_id}</code>) ကို အရင်က စစ်ပြီးသားဖြစ်ပါတယ်။ ({row[0]})"
-            return True, msg
+            return True, f"Transaction ID (<code>{tx_id}</code>) ကို အရင်က စစ်ပြီးသားဖြစ်ပါတယ်။ ({row[0]})"
 
     cur.execute("SELECT created_at FROM checked_receipts WHERE img_hash = ?", (img_hash,))
     row = cur.fetchone()
     conn.close()
 
     if row:
-        msg = f"ဒီပြေစာပုံကို အရင်က အသုံးပြုပြီးသားဖြစ်ပါတယ်။ ({row[0]})"
-        return True, msg
+        return True, f"ဒီပြေစာပုံကို အရင်က အသုံးပြုပြီးသားဖြစ်ပါတယ်။ ({row[0]})"
 
     return False, None
 
@@ -104,6 +103,14 @@ def preprocess_image(img_bytes: bytes) -> Image.Image:
         scale = 1600 / max(w, h)
         image = image.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
     return ImageOps.grayscale(image)
+
+
+def extract_ocr_text(processed_img: Image.Image) -> str:
+    try:
+        return pytesseract.image_to_string(processed_img, lang="eng+mya", config="--psm 6")
+    except Exception as e:
+        print("OCR eng+mya fallback to eng:", e)
+        return pytesseract.image_to_string(processed_img, lang="eng", config="--psm 6")
 
 
 def normalize_text(text: str) -> str:
@@ -172,29 +179,10 @@ def send_reply(chat_id: int, text: str, reply_to_message_id: int | None = None) 
         print("Send message error:", e)
 
 
-@app.get("/")
-def health():
-    return "Payment bot is running.", 200
-
-
-@app.get("/health")
-def health_alias():
-    return "OK", 200
-
-
-@app.post("/webhook")
-def webhook():
-    if not BOT_TOKEN:
-        return "BOT_TOKEN not configured", 500
-
-    update = request.get_json(silent=True) or {}
-    msg = update.get("message") or update.get("edited_message")
-    if not msg:
-        return "ok", 200
-
+def handle_message(msg: dict) -> None:
     photos = msg.get("photo")
     if not photos:
-        return "ok", 200
+        return
 
     chat_id = msg["chat"]["id"]
     msg_id = msg["message_id"]
@@ -210,7 +198,7 @@ def webhook():
         ).json()
         if not file_info.get("ok"):
             send_reply(chat_id, "⚠️ ပုံဖိုင်ကို ရယူ၍ မရပါ။", reply_to_message_id=msg_id)
-            return "ok", 200
+            return
 
         file_path = file_info["result"]["file_path"]
         img_bytes = requests.get(
@@ -219,7 +207,7 @@ def webhook():
 
         img_hash = hashlib.sha256(img_bytes).hexdigest()
         processed_img = preprocess_image(img_bytes)
-        ocr_text = pytesseract.image_to_string(processed_img, lang="eng+mya", config="--psm 6")
+        ocr_text = extract_ocr_text(processed_img)
         print("OCR TEXT:", repr(ocr_text))
 
         parsed = parse_receipt(ocr_text)
@@ -235,7 +223,7 @@ def webhook():
             lines.append("❌ <b>Duplicate Receipt!</b>")
             lines.append(dup_reason or "ပြေစာ ထပ်နေပါသည်။")
             send_reply(chat_id, "\n".join(lines), reply_to_message_id=msg_id)
-            return "ok", 200
+            return
 
         if amount != "N/A" or tx_id:
             save_receipt(tx_id, img_hash, provider, amount, chat_id, user_id, caption)
@@ -253,13 +241,55 @@ def webhook():
         send_reply(chat_id, "\n".join(lines), reply_to_message_id=msg_id)
 
     except Exception as e:
-        print("Webhook processing error:", e)
+        print("Message processing error:", e)
         send_reply(chat_id, "⚠️ Receipt စစ်နေစဉ် Error တက်သွားပါတယ်။", reply_to_message_id=msg_id)
 
-    return "ok", 200
+
+def poll_updates() -> None:
+    if not BOT_TOKEN:
+        print("Missing BOT_TOKEN")
+        return
+
+    try:
+        requests.get(f"{TELEGRAM_API}/deleteWebhook", timeout=15)
+    except Exception as e:
+        print("deleteWebhook error:", e)
+
+    offset = 0
+    while True:
+        try:
+            resp = requests.get(
+                f"{TELEGRAM_API}/getUpdates",
+                params={"offset": offset, "timeout": 25},
+                timeout=35,
+            )
+            data = resp.json()
+            if data.get("ok"):
+                for upd in data.get("result", []):
+                    offset = upd["update_id"] + 1
+                    msg = upd.get("message") or upd.get("edited_message")
+                    if msg:
+                        handle_message(msg)
+            else:
+                print("getUpdates not ok:", data)
+                time.sleep(3)
+        except Exception as e:
+            print("Polling error:", e)
+            time.sleep(3)
+
+
+@app.get("/")
+def health():
+    return "Payment bot is running.", 200
+
+
+@app.get("/health")
+def health_alias():
+    return "OK", 200
 
 
 init_db()
+threading.Thread(target=poll_updates, daemon=True).start()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)
