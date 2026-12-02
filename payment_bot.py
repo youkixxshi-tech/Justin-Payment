@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from io import BytesIO
 import json
 import logging
@@ -24,30 +25,24 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
-KEEPALIVE_INTERVAL_SECONDS = 300  # 5 minutes
+KEEPALIVE_INTERVAL_SECONDS = 300
 DEFAULT_KEEPALIVE_URL = ""
 
-TID_STORE_FILE = Path("verified_tids.json")
+STORE_FILE = Path("verified_tids.json")
 
-# စာသားတိုက်ရိုက်ပို့ခြင်းအတွက် (ဥပမာ: "TID123456 5000" သို့မဟုတ် "200001234567 15000")
-PAYMENT_TEXT_PATTERN = re.compile(
-    r"([A-Za-z0-9\-_]{6,40})\s+(\d+(?:,\d{3})*(?:\.\d{1,2})?)"
+TEXT_PAIR_RE = re.compile(
+    r"([A-Za-z0-9\-_]{5,40})\s+(\d+(?:,\d{3})*(?:\.\d{1,2})?)"
 )
-
-# KPay / WavePay Slip စာသားထဲက TID ရှာရန် patterns
-TID_PATTERNS = [
+TID_RE_LIST = [
     re.compile(
-        r"(?:transaction\s*(?:id|no\.?|#)|trans\.?\s*id|tid|reference\s*(?:id|no\.?)|ref\.?\s*(?:no\.?|id)?)\s*[:\-]?\s*([A-Za-z0-9\-_]{6,40})",
+        r"(?:transaction\s*(?:id|no\.?|#)|trans\.?\s*id|tid|reference\s*(?:id|no\.?)|ref\.?\s*(?:no\.?|id)?|voucher\s*(?:no\.?|id)?)\s*[:\-]?\s*([A-Za-z0-9\-_]{6,40})",
         re.IGNORECASE,
     ),
-    # WavePay / KPay ဂဏန်းရှည် TID များ (ဥပမာ 10-25 digits)
     re.compile(r"\b(\d{10,25})\b"),
 ]
-
-# KPay / WavePay Slip စာသားထဲက Amount ရှာရန် patterns (MMK / Ks / Kyats / THB စသည်)
-AMOUNT_PATTERNS = [
+AMOUNT_RE_LIST = [
     re.compile(
         r"(?:amount|total|paid|transfer\s*amount)\s*[:\-]?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(?:mmk|ks|kyats?)?",
         re.IGNORECASE,
@@ -63,309 +58,297 @@ AMOUNT_PATTERNS = [
 ]
 
 
-def clean_url(raw_url: str | None) -> str:
-  if not raw_url:
+def clean_url(raw: str | None) -> str:
+  if not raw:
     return ""
-  text = raw_url.strip().strip("[]()\"' \t\r\n")
-  parsed = urlparse(text)
+  s = raw.strip().strip("[]()\"' \t\r\n")
+  parsed = urlparse(s)
   if parsed.scheme in ("http", "https") and parsed.netloc:
-    return text.rstrip("/")
+    return s.rstrip("/")
   return ""
 
 
-def resolve_keepalive_url() -> str:
-  explicit = clean_url(os.getenv("KEEPALIVE_URL"))
-  if explicit:
-    return explicit if explicit.endswith("/health") else f"{explicit}/health"
-  render_url = clean_url(os.getenv("RENDER_EXTERNAL_URL"))
-  if render_url:
-    return render_url if render_url.endswith("/health") else f"{render_url}/health"
-  fallback = clean_url(DEFAULT_KEEPALIVE_URL)
-  if fallback:
-    return fallback if fallback.endswith("/health") else f"{fallback}/health"
+def get_keepalive_url() -> str:
+  for env_key in ("KEEPALIVE_URL", "RENDER_EXTERNAL_URL"):
+    val = clean_url(os.getenv(env_key))
+    if val:
+      return val if val.endswith("/health") else f"{val}/health"
+  fb = clean_url(DEFAULT_KEEPALIVE_URL)
+  if fb:
+    return fb if fb.endswith("/health") else f"{fb}/health"
   return ""
 
 
-KEEPALIVE_URL = resolve_keepalive_url()
+KEEPALIVE_URL = get_keepalive_url()
 
 
-def load_verified_tids() -> dict[str, dict]:
-  if not TID_STORE_FILE.exists():
+def load_store() -> dict[str, dict]:
+  if not STORE_FILE.exists():
     return {}
   try:
-    with TID_STORE_FILE.open("r", encoding="utf-8") as f:
+    with STORE_FILE.open("r", encoding="utf-8") as f:
       data = json.load(f)
       return data if isinstance(data, dict) else {}
   except Exception as e:
-    logger.warning("Failed to load verified_tids.json: %s", e)
+    logger.warning("Store load failed: %s", e)
     return {}
 
 
-def save_verified_tids(records: dict[str, dict]) -> None:
+def save_store(data: dict[str, dict]) -> None:
   try:
-    with TID_STORE_FILE.open("w", encoding="utf-8") as f:
-      json.dump(records, f, ensure_ascii=False, indent=2)
+    with STORE_FILE.open("w", encoding="utf-8") as f:
+      json.dump(data, f, ensure_ascii=False, indent=2)
   except Exception as e:
-    logger.error("Failed to save verified_tids.json: %s", e)
+    logger.error("Store save failed: %s", e)
 
 
-VERIFIED_TIDS: dict[str, dict] = load_verified_tids()
+VERIFIED_RECORDS: dict[str, dict] = load_store()
 
 
-def detect_wallet_provider(raw_text: str) -> str:
-  lowered = raw_text.lower()
-  if "kbzpay" in lowered or "kbz" in lowered or "kpay" in lowered:
-    return "KPay (KBZPay)"
-  if "wavepay" in lowered or "wave money" in lowered or "wave" in lowered:
+def detect_provider(text: str) -> str:
+  low = text.lower()
+  if "wavepay" in low or "wave money" in low or "wave" in low:
     return "WavePay"
-  return "KPay / WavePay"
+  return "KBZPay"
 
 
-def parse_amount(raw_num: str) -> float | None:
+def parse_amount(num_str: str) -> float | None:
   try:
-    val = float(raw_num.replace(",", "").strip())
+    val = float(num_str.replace(",", "").strip())
     return val if val > 0 else None
   except ValueError:
     return None
 
 
-def extract_tid_and_amount_from_slip_text(
-    text: str,
-) -> tuple[str | None, float | None]:
-  found_tid: str | None = None
-  for pattern in TID_PATTERNS:
-    m = pattern.search(text)
+def format_ks(amount: float) -> str:
+  if amount.is_integer():
+    return f"{int(amount):,} Ks"
+  return f"{amount:,.2f} Ks"
+
+
+def extract_user_display(text: str, tid: str | None, fallback: str) -> str:
+  phone = re.search(r"\b(09\d{7,10})\b", text)
+  if phone:
+    return phone.group(1)
+  for m in re.finditer(r"\b(\d{7,12})\b", text):
+    cand = m.group(1)
+    if tid and cand == tid:
+      continue
+    return cand
+  return tid or fallback
+
+
+def parse_slip_text(text: str, fallback_user: str) -> tuple[str | None, float | None, str]:
+  tid: str | None = None
+  for pat in TID_RE_LIST:
+    m = pat.search(text)
     if m:
-      candidate = m.group(1).strip().upper()
-      # ငွေပမာဏသေးသေးများကို TID အဖြစ် မမှားစေရန်
-      if not (candidate.isdigit() and len(candidate) < 8):
-        found_tid = candidate
+      cand = m.group(1).strip().upper()
+      if not (cand.isdigit() and len(cand) < 8):
+        tid = cand
         break
 
-  found_amount: float | None = None
-  for pattern in AMOUNT_PATTERNS:
-    m = pattern.search(text)
+  amount: float | None = None
+  for pat in AMOUNT_RE_LIST:
+    m = pat.search(text)
     if m:
-      amt = parse_amount(m.group(1))
-      if amt is not None:
-        found_amount = amt
+      val = parse_amount(m.group(1))
+      if val is not None:
+        amount = val
         break
 
-  # Amount tag မပါဘဲ ငွေပမာဏဖြစ်နိုင်တဲ့ ဂဏန်းသက်သက် (ဥပမာ 5,000 သို့မဟုတ် 15000) ရှာခြင်း
-  if found_amount is None:
+  if amount is None:
     for m in re.finditer(r"\b(\d{1,3}(?:,\d{3})+|\d{3,8})\b", text):
-      token = m.group(1)
-      if found_tid and token.upper() == found_tid:
+      tok = m.group(1)
+      if tid and tok.upper() == tid:
         continue
-      # ဖုန်းနံပါတ်ပုံစံ 09... ကို ကျော်ခြင်း
-      digits_only = token.replace(",", "")
-      if digits_only.startswith("09") and len(digits_only) >= 9:
+      digits = tok.replace(",", "")
+      if digits.startswith("09") and len(digits) >= 9:
         continue
-      amt = parse_amount(token)
-      if amt is not None and amt >= 100:
-        found_amount = amt
+      val = parse_amount(tok)
+      if val is not None and val >= 100:
+        amount = val
         break
 
-  return found_tid, found_amount
+  user_disp = extract_user_display(text, tid, fallback_user)
+  return tid, amount, user_disp
 
 
-def run_ocr_on_image_bytes(image_bytes: bytes) -> tuple[str, str | None]:
+def ocr_image(image_bytes: bytes) -> tuple[str, str | None]:
   try:
-    image = Image.open(BytesIO(image_bytes))
-    image = ImageOps.exif_transpose(image).convert("L")
-    # OCR ပိုပီပြင်စေရန် အရွယ်အစား အနည်းငယ်ချဲ့ပြီး contrast မြှင့်ခြင်း
-    w, h = image.size
+    img = Image.open(BytesIO(image_bytes))
+    img = ImageOps.exif_transpose(img).convert("L")
+    w, h = img.size
     if max(w, h) < 1600:
-      image = image.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
-    image = ImageEnhance.Contrast(image).enhance(1.6)
-    extracted_text = pytesseract.image_to_string(image, config="--psm 6")
-    return extracted_text or "", None
+      img = img.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
+    img = ImageEnhance.Contrast(img).enhance(1.6)
+    out = pytesseract.image_to_string(img, config="--psm 6")
+    return out or "", None
   except pytesseract.TesseractNotFoundError:
-    return (
-        "",
-        "Tesseract OCR binary မတွေ့ပါ (Server တွင် tesseract-ocr ထည့်ရန် လိုအပ်ပါသည်)။",
-    )
+    return "", "tesseract-ocr not found"
   except Exception as e:
     logger.error("OCR error: %s", e)
-    return "", f"ပုံဖတ်ရာတွင် အမှားဖြစ်သွားပါသည် ({e})။"
+    return "", str(e)
 
 
-async def verify_and_record_payment(
+async def reply_receipt(
     update: Update,
-    tid: str,
-    amount_val: float,
-    provider: str = "KPay / WavePay",
-    source_label: str = "Text",
+    key: str,
+    amount: float,
+    provider: str,
+    user_disp: str,
 ) -> None:
   if not update.message:
     return
+  clean_key = key.strip().upper()
+  ks_str = format_ks(amount)
+  user_line = user_disp.strip() or clean_key
 
-  tid = tid.strip().upper()
-  if tid in VERIFIED_TIDS:
-    prev = VERIFIED_TIDS[tid]
+  if clean_key in VERIFIED_RECORDS:
     await update.message.reply_text(
-        "⚠️ *DUPLICATE TID DETECTED*\n\n"
-        f"🏦 *Provider:* *{provider}*\n"
-        f"🧾 *TID:* `{tid}`\n"
-        f"💰 *Previous Amount:* *{float(prev.get('amount', 0)):,.0f} MMK*\n"
-        "📌 *Status:* *Already Used (Reject)*",
-        parse_mode="Markdown",
+        f"⚠️ Duplicate Receipt\n{provider} | {ks_str}\n👤 {user_line}"
     )
     return
 
-  VERIFIED_TIDS[tid] = {
-      "amount": amount_val,
+  VERIFIED_RECORDS[clean_key] = {
+      "amount": amount,
       "provider": provider,
-      "source": source_label,
-      "user_id": update.effective_user.id if update.effective_user else None,
+      "user": user_line,
+      "tg_id": update.effective_user.id if update.effective_user else None,
   }
-  save_verified_tids(VERIFIED_TIDS)
+  save_store(VERIFIED_RECORDS)
 
   await update.message.reply_text(
-      "✅ *PAYMENT SLIP / TID LOGGED*\n\n"
-      f"🏦 *Provider:* *{provider}*\n"
-      f"🧾 *TID:* `{tid}`\n"
-      f"💰 *AMOUNT:* *{amount_val:,.0f} MMK*\n"
-      f"📥 *Input:* *{source_label}*\n"
-      "📌 *NOTE:* *Manual / Merchant API Check Pending*",
-      parse_mode="Markdown",
+      f"✅ Receipt Checked\n{provider} | {ks_str}\n👤 {user_line}"
   )
 
 
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if not update.message:
     return
   await update.message.reply_text(
-      "💳 *KPay / WavePay Slip & TID Checker Ready!*\n\n"
-      "• *ငွေလွှဲ Slip ပုံ* တိုက်ရိုက်ပို့နိုင်ပါသည်\n"
-      "• သို့မဟုတ် *TID နဲ့ ငွေပမာဏ* ကို ဒီလို ပို့ပေးပါ —\n"
-      "*TID987654321 5000*\n\n"
+      "💳 KBZPay / WavePay Receipt Checker Ready!\n\n"
+      "Slip ပုံ ပို့ပေးပါ။\n\n"
       "Commands:\n"
-      "• `/stats` — စစ်ပြီးသား TID အရေအတွက် ကြည့်ရန်\n"
-      "• `/reset_tid <TID>` — TID တစ်ခုကို ပြန်ဖြုတ်ရန်",
-      parse_mode="Markdown",
+      "/stats — စုစုပေါင်း မှတ်တမ်း\n"
+      "/reset_tid <ID> — မှတ်တမ်းဖြုတ်ရန်"
   )
 
 
-async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if not update.message:
     return
-  total_count = len(VERIFIED_TIDS)
-  total_amount = sum(
-      float(item.get("amount", 0)) for item in VERIFIED_TIDS.values()
-  )
+  cnt = len(VERIFIED_RECORDS)
+  total = sum(float(v.get("amount", 0)) for v in VERIFIED_RECORDS.values())
   await update.message.reply_text(
-      "📊 *Payment Check Stats*\n\n"
-      f"• Verified TIDs: *{total_count}*\n"
-      f"• Total Amount Logged: *{total_amount:,.0f} MMK*",
-      parse_mode="Markdown",
+      f"📊 Total Receipts: {cnt}\n💰 Total Amount: {format_ks(total)}"
   )
 
 
-async def reset_tid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_reset_tid(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if not update.message:
     return
   if not context.args:
-    await update.message.reply_text(
-        "သုံးနည်း: `/reset_tid TID123456`", parse_mode="Markdown"
-    )
+    await update.message.reply_text("သုံးနည်း: /reset_tid <ID>")
     return
-  tid_key = context.args[0].strip().upper()
-  if tid_key in VERIFIED_TIDS:
-    VERIFIED_TIDS.pop(tid_key, None)
-    save_verified_tids(VERIFIED_TIDS)
-    await update.message.reply_text(
-        f"🗑️ *{tid_key}* ကို မှတ်တမ်းထဲက ဖယ်ရှားပြီးပါပြီ။",
-        parse_mode="Markdown",
-    )
+  key = context.args[0].strip().upper()
+  if key in VERIFIED_RECORDS:
+    VERIFIED_RECORDS.pop(key, None)
+    save_store(VERIFIED_RECORDS)
+    await update.message.reply_text(f"🗑️ {key} ကို ဖယ်ရှားပြီးပါပြီ။")
   else:
-    await update.message.reply_text(
-        f"ℹ️ *{tid_key}* ကို မှတ်တမ်းထဲမှာ မတွေ့ပါ။", parse_mode="Markdown"
-    )
+    await update.message.reply_text(f"ℹ️ {key} ကို မတွေ့ပါ။")
 
 
-async def handle_photo_message(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-):
+async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if not update.message or not update.message.photo:
     return
 
-  status_msg = await update.message.reply_text(
-      "🖼️ *KPay / WavePay Slip ပုံကို စစ်ဆေးနေပါသည်...*",
-      parse_mode="Markdown",
+  tg_user_id = (
+      str(update.effective_user.id)
+      if (update.effective_user and update.effective_user.id)
+      else "Unknown"
   )
 
-  photo_file = await update.message.photo[-1].get_file()
+  photo = await update.message.photo[-1].get_file()
   buf = BytesIO()
-  await photo_file.download_to_memory(out=buf)
-  image_bytes = buf.getvalue()
+  await photo.download_to_memory(out=buf)
+  raw_bytes = buf.getvalue()
 
-  ocr_text, ocr_err = await asyncio.to_thread(
-      run_ocr_on_image_bytes, image_bytes
-  )
+  img_hash = hashlib.sha256(raw_bytes).hexdigest()[:16].upper()
+  caption = (update.message.caption or "").strip()
 
-  if ocr_err:
-    await status_msg.edit_text(
-        "⚠️ *ပုံထဲက စာသားကို တိုက်ရိုက်ဖတ်မရသေးပါ*\n\n"
-        f"📌 *Reason:* `{ocr_err}`\n"
-        "💡 *TID နဲ့ ငွေပမာဏ* ကို စာသားနဲ့ ဒီလို ပို့ပေးပါ —\n"
-        "*TID12345678 5000*",
-        parse_mode="Markdown",
-    )
+  ocr_text, ocr_err = await asyncio.to_thread(ocr_image, raw_bytes)
+  combined = f"{caption}\n{ocr_text}".strip()
+
+  provider = detect_provider(combined)
+  tid, amount, user_disp = parse_slip_text(combined, tg_user_id)
+
+  if amount is None and caption:
+    m_pair = TEXT_PAIR_RE.search(caption)
+    if m_pair:
+      if not tid:
+        tid = m_pair.group(1).strip().upper()
+      amount = parse_amount(m_pair.group(2))
+    else:
+      m_num = re.search(r"\b(\d{1,3}(?:,\d{3})+|\d{3,8})\b", caption)
+      if m_num:
+        amount = parse_amount(m_num.group(1))
+
+  if amount is None:
+    if ocr_err:
+      await update.message.reply_text(
+          "⚠️ OCR engine (`tesseract-ocr`) မရှိသေးပါ။\n"
+          "Render တွင် `Dockerfile` ဖြင့် Deploy လုပ်ပါ သို့မဟုတ် Caption တွင်"
+          " ငွေပမာဏ ထည့်ပို့ပါ။"
+      )
+    else:
+      await update.message.reply_text(
+          "⚠️ Slip ပုံထဲက ငွေပမာဏကို ရှာမတွေ့ပါ။ ရှင်းလင်းသော ပုံ ပြန်ပို့ပါ။"
+      )
     return
 
-  caption = update.message.caption or ""
-  combined_text = f"{caption}\n{ocr_text}".strip()
-  provider = detect_wallet_provider(combined_text)
-  tid, amount_val = extract_tid_and_amount_from_slip_text(combined_text)
-
-  if not tid or amount_val is None:
-    await status_msg.edit_text(
-        "⚠️ *Slip ပုံထဲက TID သို့မဟုတ် Amount ကို အပြည့်အစုံ ရှာမတွေ့ပါ*\n\n"
-        f"🏦 *Detected Provider:* *{provider}*\n"
-        f"🧾 *Found TID:* `{tid or 'Not Found'}`\n"
-        f"💰 *Found Amount:* *{f'{amount_val:,.0f} MMK' if amount_val else 'Not Found'}*\n\n"
-        "💡 *TID နဲ့ Amount* ကို စာသားနဲ့ တွဲပို့ကြည့်ပါ (ဥပမာ: `TID12345678 5000`)",
-        parse_mode="Markdown",
-    )
-    return
-
-  await status_msg.delete()
-  await verify_and_record_payment(
+  record_key = tid or f"IMG_{img_hash}"
+  await reply_receipt(
       update=update,
-      tid=tid,
-      amount_val=amount_val,
+      key=record_key,
+      amount=amount,
       provider=provider,
-      source_label="Slip Photo (OCR)",
+      user_disp=user_disp,
   )
 
 
-async def handle_payment_text_message(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-):
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
   if not update.message or not update.message.text:
     return
 
   text = update.message.text.strip()
-  match = PAYMENT_TEXT_PATTERN.search(text)
-  if not match:
+  m = TEXT_PAIR_RE.search(text)
+  if not m:
     return
 
-  tid = match.group(1).strip().upper()
-  amount_val = parse_amount(match.group(2))
-  if amount_val is None:
+  tid = m.group(1).strip().upper()
+  amount = parse_amount(m.group(2))
+  if amount is None:
     return
 
-  if tid.isdigit() and len(tid) >= 9 and amount_val < 100:
+  if tid.isdigit() and len(tid) >= 9 and amount < 100:
     return
 
-  provider = detect_wallet_provider(text)
-  await verify_and_record_payment(
+  tg_user_id = (
+      str(update.effective_user.id)
+      if (update.effective_user and update.effective_user.id)
+      else tid
+  )
+  provider = detect_provider(text)
+  user_disp = extract_user_display(text, tid, tg_user_id)
+
+  await reply_receipt(
       update=update,
-      tid=tid,
-      amount_val=amount_val,
+      key=tid,
+      amount=amount,
       provider=provider,
-      source_label="Text Message",
+      user_disp=user_disp,
   )
 
 
@@ -373,7 +356,7 @@ async def health_handler(request: web.Request) -> web.Response:
   return web.Response(text="OK")
 
 
-async def run_web_server():
+async def start_web_server():
   app = web.Application()
   for path in ("/", "/health"):
     app.router.add_get(path, health_handler)
@@ -381,19 +364,13 @@ async def run_web_server():
   await runner.setup()
   site = web.TCPSite(runner, "0.0.0.0", PORT)
   await site.start()
-  logger.info("Payment bot web server listening on port %s", PORT)
+  logger.info("Web server listening on port %s", PORT)
 
 
-async def keepalive_loop(url: str, interval_seconds: int):
+async def keepalive_loop(url: str, interval: int):
   if not url:
-    logger.info(
-        "Keep-alive URL not set; relying on external monitor (e.g."
-        " UptimeRobot)."
-    )
+    logger.info("Keep-alive URL not set.")
     return
-  logger.info(
-      "Keep-alive task started for %s every %ss", url, interval_seconds
-  )
   await asyncio.sleep(30)
   timeout = ClientTimeout(total=8)
   async with ClientSession(timeout=timeout) as session:
@@ -402,34 +379,29 @@ async def keepalive_loop(url: str, interval_seconds: int):
         async with session.get(url) as resp:
           logger.info("Keep-alive ping %s -> HTTP %s", url, resp.status)
       except Exception as e:
-        logger.warning("Keep-alive ping failed for %s: %s", url, e)
-      await asyncio.sleep(interval_seconds)
+        logger.warning("Keep-alive ping failed: %s", e)
+      await asyncio.sleep(interval)
 
 
 async def main():
-  if not BOT_TOKEN or BOT_TOKEN == "YOUR_NEW_PAYMENT_BOT_TOKEN":
-    raise RuntimeError(
-        "BOT_TOKEN is missing! Set BOT_TOKEN env var or edit BOT_TOKEN in"
-        " payment_bot.py."
-    )
+  if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is required.")
 
-  await run_web_server()
+  await start_web_server()
 
   tg_app = ApplicationBuilder().token(BOT_TOKEN).build()
-  tg_app.add_handler(CommandHandler("start", start_command))
-  tg_app.add_handler(CommandHandler("stats", stats_command))
-  tg_app.add_handler(CommandHandler("reset_tid", reset_tid_command))
-  tg_app.add_handler(MessageHandler(filters.PHOTO, handle_photo_message))
+  tg_app.add_handler(CommandHandler("start", cmd_start))
+  tg_app.add_handler(CommandHandler("stats", cmd_stats))
+  tg_app.add_handler(CommandHandler("reset_tid", cmd_reset_tid))
+  tg_app.add_handler(MessageHandler(filters.PHOTO, on_photo))
   tg_app.add_handler(
-      MessageHandler(
-          filters.TEXT & ~filters.COMMAND, handle_payment_text_message
-      )
+      MessageHandler(filters.TEXT & ~filters.COMMAND, on_text)
   )
 
   await tg_app.initialize()
   await tg_app.start()
   await tg_app.updater.start_polling(drop_pending_updates=True)
-  logger.info("Payment Telegram Bot (Text + Photo OCR) polling started.")
+  logger.info("Payment bot started.")
 
   asyncio.create_task(keepalive_loop(KEEPALIVE_URL, KEEPALIVE_INTERVAL_SECONDS))
 
