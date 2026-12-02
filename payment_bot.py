@@ -4,17 +4,16 @@ import re
 import sqlite3
 from io import BytesIO
 from flask import Flask, request
+import pytesseract
 from PIL import Image, ImageOps
 import requests
 
 DEFAULT_BOT_TOKEN = "8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU"
 BOT_TOKEN = (os.environ.get("BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
 DB_PATH = (os.environ.get("DB_PATH") or "receipts.db").strip()
-OCR_API_KEY = (os.environ.get("OCR_API_KEY") or "helloworld").strip()
 PORT = int(os.environ.get("PORT", "10000"))
 
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
-OCR_API_URL = "https://api.ocr.space/parse/image"
 
 app = Flask(__name__)
 
@@ -96,39 +95,13 @@ def save_receipt(
     conn.close()
 
 
-def compress_image_for_ocr(img_bytes: bytes) -> bytes:
+def preprocess_image(img_bytes: bytes) -> Image.Image:
     image = Image.open(BytesIO(img_bytes)).convert("RGB")
     w, h = image.size
-    if max(w, h) > 1800:
-        scale = 1800 / max(w, h)
+    if max(w, h) < 1600:
+        scale = 1600 / max(w, h)
         image = image.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
-    gray = ImageOps.grayscale(image)
-    buf = BytesIO()
-    gray.save(buf, format="JPEG", quality=85, optimize=True)
-    return buf.getvalue()
-
-
-def run_ocr(img_bytes: bytes) -> str:
-    jpeg_bytes = compress_image_for_ocr(img_bytes)
-    files = {"file": ("receipt.jpg", jpeg_bytes, "image/jpeg")}
-    data = {
-        "apikey": OCR_API_KEY,
-        "language": "eng",
-        "isOverlayRequired": False,
-        "OCREngine": 2,
-    }
-    resp = requests.post(OCR_API_URL, files=files, data=data, timeout=30)
-    resp.raise_for_status()
-    result = resp.json()
-
-    if result.get("IsErroredOnProcessing"):
-        err_msg = result.get("ErrorMessage") or ["OCR processing failed"]
-        raise RuntimeError(", ".join(err_msg) if isinstance(err_msg, list) else str(err_msg))
-
-    parsed_results = result.get("ParsedResults") or []
-    if not parsed_results:
-        return ""
-    return parsed_results[0].get("ParsedText") or ""
+    return ImageOps.grayscale(image)
 
 
 def parse_receipt(text: str) -> dict:
@@ -233,7 +206,8 @@ def webhook():
         ).content
 
         img_hash = hashlib.sha256(img_bytes).hexdigest()
-        ocr_text = run_ocr(img_bytes)
+        processed_img = preprocess_image(img_bytes)
+        ocr_text = pytesseract.image_to_string(processed_img, config="--psm 6")
 
         parsed = parse_receipt(ocr_text)
         tx_id = parsed["tx_id"]
