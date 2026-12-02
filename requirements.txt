@@ -1,3 +1,5 @@
 python-telegram-bot==22.8
 aiohttp
 requests
+pytesseract
+Pillow
