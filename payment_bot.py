@@ -160,7 +160,7 @@ def send_reply(chat_id: int, text: str, reply_to_message_id: int | None = None) 
 
 @app.get("/")
 def health():
-    return "Payment Check Bot is running.", 200
+    return "Payment bot is running.", 200
 
 
 @app.get("/health")
