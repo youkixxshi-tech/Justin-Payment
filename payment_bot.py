@@ -15,6 +15,13 @@ DB_PATH = (os.environ.get("DB_PATH") or "receipts.db").strip()
 OCR_API_KEY = (os.environ.get("OCR_API_KEY") or "helloworld").strip()
 PORT = int(os.environ.get("PORT", "10000"))
 
+# ကိုယ့် Wave / KBZPay အကောင့်ရဲ့ နာမည် သို့မဟုတ် ဖုန်းနံပါတ်/ဂဏန်းများ (lowercase ဖြင့် ထည့်ပါ)
+# ဥပမာ - ["justin kyle", "09123456789"]
+ALLOWED_RECEIVERS: list[str] = []
+
+# True ပြောင်းထားရင် ပြေစာထဲမှာ ကိုယ့် receiver အချက်အလက် မပါရင် Manual စစ်ဆေးရန် ခွဲထုတ်ပါမယ်
+STRICT_RECEIVER_CHECK = False
+
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 OCR_API_URL = "https://api.ocr.space/parse/image"
 MYANMAR_DIGITS = str.maketrans("၀၁၂၃၄၅၆၇၈၉", "0123456789")
@@ -42,6 +49,7 @@ def init_db() -> None:
             img_hash TEXT,
             provider TEXT,
             amount TEXT,
+            status TEXT DEFAULT 'verified',
             chat_id INTEGER,
             user_id INTEGER,
             caption TEXT,
@@ -58,18 +66,18 @@ def is_duplicate(tx_id: str | None, img_hash: str) -> tuple[bool, str | None]:
     cur = conn.cursor()
 
     if tx_id:
-        cur.execute("SELECT created_at FROM checked_receipts WHERE tx_id = ?", (tx_id,))
+        cur.execute("SELECT created_at, status FROM checked_receipts WHERE tx_id = ?", (tx_id,))
         row = cur.fetchone()
         if row:
             conn.close()
-            return True, f"Transaction ID (<code>{tx_id}</code>) ကို အရင်က စစ်ပြီးသားဖြစ်ပါတယ်။ ({row[0]})"
+            return True, f"Transaction ID (<code>{tx_id}</code>) ကို အရင်က စစ်ပြီးသားဖြစ်ပါတယ်။ ({row[0]} | {row[1]})"
 
-    cur.execute("SELECT created_at FROM checked_receipts WHERE img_hash = ?", (img_hash,))
+    cur.execute("SELECT created_at, status FROM checked_receipts WHERE img_hash = ?", (img_hash,))
     row = cur.fetchone()
     conn.close()
 
     if row:
-        return True, f"ဒီပြေစာပုံကို အရင်က အသုံးပြုပြီးသားဖြစ်ပါတယ်။ ({row[0]})"
+        return True, f"ဒီပြေစာပုံကို အရင်က အသုံးပြုပြီးသားဖြစ်ပါတယ်။ ({row[0]} | {row[1]})"
 
     return False, None
 
@@ -79,6 +87,7 @@ def save_receipt(
     img_hash: str,
     provider: str,
     amount: str,
+    status: str,
     chat_id: int,
     user_id: int | None,
     caption: str,
@@ -88,10 +97,10 @@ def save_receipt(
     cur.execute(
         """
         INSERT OR IGNORE INTO checked_receipts
-        (tx_id, img_hash, provider, amount, chat_id, user_id, caption)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        (tx_id, img_hash, provider, amount, status, chat_id, user_id, caption)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (tx_id, img_hash, provider, amount, chat_id, user_id, caption),
+        (tx_id, img_hash, provider, amount, status, chat_id, user_id, caption),
     )
     conn.commit()
     conn.close()
@@ -142,6 +151,18 @@ def normalize_text(text: str) -> str:
     return text.translate(MYANMAR_DIGITS)
 
 
+def check_receiver_match(norm_text: str) -> bool:
+    if not STRICT_RECEIVER_CHECK or not ALLOWED_RECEIVERS:
+        return True
+    low = norm_text.lower()
+    compact_text = re.sub(r"\s+", " ", low)
+    for item in ALLOWED_RECEIVERS:
+        target = normalize_text(item).strip().lower()
+        if target and target in compact_text:
+            return True
+    return False
+
+
 def parse_receipt(raw_text: str) -> dict:
     norm = normalize_text(raw_text)
     low = norm.lower()
@@ -153,7 +174,6 @@ def parse_receipt(raw_text: str) -> dict:
     else:
         provider = "Unknown"
 
-    # 1) Extract TxID first (10-25 digits, excluding 10-digit 09 phone numbers)
     digits_only_space = re.sub(r"[^0-9\s]", " ", norm)
     tx_candidates = re.findall(r"\b(\d{10,25})\b", digits_only_space)
     tx_id = None
@@ -162,16 +182,13 @@ def parse_receipt(raw_text: str) -> dict:
             tx_id = cand
             break
 
-    # 2) Remove TxID from text so digits inside TxID are never treated as amount
     text_for_amount = low
     if tx_id:
         text_for_amount = text_for_amount.replace(tx_id, " ")
 
-    # Remove time/date patterns like HH:MM:SS or DD/MM/YYYY
     text_for_amount = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", text_for_amount)
     text_for_amount = re.sub(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", " ", text_for_amount)
 
-    # Prefer amounts explicitly followed by currency unit (ks / mmk / ကျပ်)
     tagged_matches = re.findall(
         r"[-+]?\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]{3,8}(?:\.[0-9]{1,2})?)\s*(?:ks|mmk|ကျပ်)",
         text_for_amount,
@@ -193,7 +210,6 @@ def parse_receipt(raw_text: str) -> dict:
                 val = float(cleaned)
             except ValueError:
                 return -1.0
-            # Avoid treating 10-digit 09 phone numbers as amount
             if len(cleaned.split(".")[0]) == 10 and cleaned.startswith("09"):
                 return -1.0
             return val + (1_000_000 if "," in s else 0)
@@ -205,10 +221,13 @@ def parse_receipt(raw_text: str) -> dict:
                 best = best[:-3]
             amount = best
 
+    receiver_ok = check_receiver_match(norm)
+
     return {
         "provider": provider,
         "amount": amount,
         "tx_id": tx_id,
+        "receiver_ok": receiver_ok,
     }
 
 
@@ -263,6 +282,7 @@ def handle_message(msg: dict) -> None:
         tx_id = parsed["tx_id"]
         provider = parsed["provider"]
         amount = parsed["amount"]
+        receiver_ok = parsed["receiver_ok"]
 
         dup, dup_reason = is_duplicate(tx_id, img_hash)
         if dup:
@@ -274,18 +294,28 @@ def handle_message(msg: dict) -> None:
             send_reply(chat_id, "\n".join(lines), reply_to_message_id=msg_id)
             return
 
+        needs_manual = (amount == "N/A") or (not tx_id) or (not receiver_ok)
+        status = "manual_review" if needs_manual else "verified"
+
         if amount != "N/A" or tx_id:
-            save_receipt(tx_id, img_hash, provider, amount, chat_id, user_id, caption)
+            save_receipt(tx_id, img_hash, provider, amount, status, chat_id, user_id, caption)
 
         lines = [f"<b>{sender}</b>"]
         if caption:
             lines.append(f"<code>{caption}</code>")
-        lines.append("✅ <b>Receipt Checked</b>")
-        lines.append(f"{provider} | <b>{amount} Ks</b>")
-        if tx_id:
-            lines.append(f"TxID: <code>{tx_id}</code>")
+
+        if needs_manual:
+            lines.append("⚠️ <b>Manual စစ်ဆေးရန် လိုအပ်ပါသည်</b>")
+            lines.append(f"{provider} | <b>{amount} Ks</b>")
+            lines.append(f"TxID: <code>{tx_id or 'N/A'}</code>")
+            if not receiver_ok:
+                lines.append("• လက်ခံသူ အချက်အလက် မကိုက်ညီပါ (ပြေစာအတု ဖြစ်နိုင်သည်)")
+            lines.append("• Admin မှ အကောင့်ထဲ ငွေဝင်/မဝင် တိုက်စစ်ပေးပါ။")
         else:
-            lines.append("⚠️ TxID မဖတ်မိပါ (Manual စစ်ဆေးပါ)")
+            lines.append("✅ <b>Receipt Checked</b>")
+            lines.append(f"{provider} | <b>{amount} Ks</b>")
+            lines.append(f"TxID: <code>{tx_id}</code>")
+            lines.append("ℹ️ <i>ပြေစာအတု/အစစ် အတည်ပြုရန် TxID ကို Account ထဲ တိုက်စစ်ပါ။</i>")
 
         send_reply(chat_id, "\n".join(lines), reply_to_message_id=msg_id)
 
