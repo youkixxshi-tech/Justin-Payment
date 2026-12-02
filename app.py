@@ -8,14 +8,19 @@ import pytesseract
 from PIL import Image, ImageOps
 import requests
 
-BOT_TOKEN = os.environ.get("8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU", "").strip()
-DB_PATH = os.environ.get("DB_PATH", "receipts.db")
+DEFAULT_BOT_TOKEN = "8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU"
+BOT_TOKEN = (os.environ.get("BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
+DB_PATH = (os.environ.get("DB_PATH") or "receipts.db").strip()
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 app = Flask(__name__)
 
 
 def init_db() -> None:
+    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
