@@ -25,7 +25,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+BOT_TOKEN = os.getenv("8917543209:AAFfsdu76fofHv0R3FKaaYPpn2xCBC0eNYU", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 KEEPALIVE_INTERVAL_SECONDS = 300
 DEFAULT_KEEPALIVE_URL = ""
