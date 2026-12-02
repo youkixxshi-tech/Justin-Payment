@@ -124,21 +124,25 @@ def parse_amount(num_str: str) -> float | None:
 
 
 def format_ks(amount: float) -> str:
-  if amount.is_integer():
-    return f"{int(amount):,} Ks"
-  return f"{amount:,.2f} Ks"
+  val = abs(amount)
+  if val.is_integer():
+    return f"{int(val):,} Ks"
+  return f"{val:,.2f} Ks"
 
 
 def extract_user_display(text: str, tid: str | None, fallback: str) -> str:
   phone = re.search(r"\b(09\d{7,10})\b", text)
   if phone:
     return phone.group(1)
+  m_9_10 = re.search(r"\b(9\d{8,9})\b", text)
+  if m_9_10:
+    return m_9_10.group(1)
   for m in re.finditer(r"\b(\d{7,12})\b", text):
     cand = m.group(1)
     if tid and cand == tid:
       continue
     return cand
-  return tid or fallback
+  return fallback
 
 
 def parse_slip_text(
@@ -179,7 +183,7 @@ def parse_slip_text(
   return tid, amount, user_disp
 
 
-def ocr_image(image_bytes: bytes) -> tuple[str, str | None]:
+def ocr_image(image_bytes: bytes) -> str:
   try:
     img = Image.open(BytesIO(image_bytes))
     img = ImageOps.exif_transpose(img).convert("L")
@@ -188,12 +192,12 @@ def ocr_image(image_bytes: bytes) -> tuple[str, str | None]:
       img = img.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
     img = ImageEnhance.Contrast(img).enhance(1.6)
     out = pytesseract.image_to_string(img, config="--psm 6")
-    return out or "", None
+    return out or ""
   except pytesseract.TesseractNotFoundError:
-    return "", "tesseract-ocr not found"
+    return ""
   except Exception as e:
-    logger.error("OCR error: %s", e)
-    return "", str(e)
+    logger.warning("OCR skipped/failed: %s", e)
+    return ""
 
 
 async def reply_receipt(
@@ -283,7 +287,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
   img_hash = hashlib.sha256(raw_bytes).hexdigest()[:16].upper()
   caption = (update.message.caption or "").strip()
 
-  ocr_text, ocr_err = await asyncio.to_thread(ocr_image, raw_bytes)
+  ocr_text = await asyncio.to_thread(ocr_image, raw_bytes)
   combined = f"{caption}\n{ocr_text}".strip()
 
   provider = detect_provider(combined)
@@ -301,17 +305,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         amount = parse_amount(m_num.group(1))
 
   if amount is None:
-    if ocr_err:
-      await update.message.reply_text(
-          "⚠️ OCR engine (`tesseract-ocr`) မရှိသေးပါ။\n"
-          "Render တွင် `Dockerfile` ဖြင့် Deploy လုပ်ပါ သို့မဟုတ် Caption တွင်"
-          " ငွေပမာဏ ထည့်ပို့ပါ။"
-      )
-    else:
-      await update.message.reply_text(
-          "⚠️ Slip ပုံထဲက ငွေပမာဏကို ရှာမတွေ့ပါ။ ရှင်းလင်းသော ပုံ ပြန်ပို့ပါ။"
-      )
-    return
+    amount = 0.0
 
   record_key = tid or f"IMG_{img_hash}"
   await reply_receipt(
@@ -389,9 +383,7 @@ async def keepalive_loop(url: str, interval: int):
 
 
 async def main():
-  token = (
-      os.getenv("BOT_TOKEN", BOT_TOKEN) or BOT_TOKEN
-  ).strip()
+  token = (os.getenv("BOT_TOKEN", BOT_TOKEN) or BOT_TOKEN).strip()
   await start_web_server()
 
   if not token:
